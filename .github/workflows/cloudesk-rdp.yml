@@ -1,0 +1,155 @@
+name: Cloudesk Windows RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Enable Windows Remote Desktop & Configure User
+        id: rdp_setup
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $rdpPass = $env:RDP_PASSWORD
+          if (-not $rdpPass) {
+            $u = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; $l = 'abcdefghijkmnopqrstuvwxyz'; $d = '23456789'; $s = '@#%^&*-_=+?'
+            $all = $u + $l + $d + $s
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            $b = New-Object byte[] 16
+            $rng.GetBytes($b)
+            $picked = @($u[$b[0] % $u.Length], $l[$b[1] % $l.Length], $d[$b[2] % $d.Length], $s[$b[3] % $s.Length])
+            for ($i = 4; $i -lt 16; $i++) { $picked += $all[$b[$i] % $all.Length] }
+            $rdpPass = -join ($picked | Get-Random -Count 16)
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "auto_pw=$rdpPass"
+          }
+          $securePass = ConvertTo-SecureString $rdpPass -AsPlainText -Force
+          if (Get-LocalUser -Name "cloudesk" -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name "cloudesk" -Password $securePass
+            Enable-LocalUser -Name "cloudesk"
+          } else {
+            New-LocalUser -Name "cloudesk" -Password $securePass -FullName "Cloudesk RDP" -PasswordNeverExpires
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member "cloudesk" -ErrorAction SilentlyContinue
+          net accounts /maxpwage:UNLIMITED
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 1
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+      - name: Download & Install VS Code
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Downloading and installing VS Code (vscode)..."
+          choco install vscode -y --no-progress --ignore-checksums
+      - name: Download & Install Git
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Downloading and installing Git (git)..."
+          choco install git -y --no-progress --ignore-checksums
+      - name: Download & Install Node.js LTS
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Downloading and installing Node.js LTS (nodejs-lts)..."
+          choco install nodejs-lts -y --no-progress --ignore-checksums
+      - name: Download & Install Python 3.12
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Downloading and installing Python 3.12 (python312)..."
+          choco install python312 -y --no-progress --ignore-checksums
+      - name: Download & Install Windows Terminal
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Downloading and installing Windows Terminal (microsoft-windows-terminal)..."
+          choco install microsoft-windows-terminal -y --no-progress --ignore-checksums
+      - name: Prepare Coding Workspace
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\workspace" | Out-Null
+
+      - name: Start Pinggy Tunnel & Keep RDP Session Alive
+        shell: pwsh
+        env:
+          AUTO_RDP_PASSWORD: ${{ steps.rdp_setup.outputs.auto_pw }}
+        run: |
+          if (-not (Test-Path "C:\pinggy_key")) {
+            cmd /c 'ssh-keygen -t ed25519 -N "" -f C:\pinggy_key -q'
+          }
+          $outLog = "C:\pinggy_out.log"
+          $errLog = "C:\pinggy_err.log"
+          Remove-Item $outLog, $errLog -ErrorAction SilentlyContinue
+          $sshArgs = @(
+            "-i", "C:\pinggy_key",
+            "-p", "443",
+            "-N", "-T",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=NUL",
+            "-o", "BatchMode=yes",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            "-R", "0:127.0.0.1:3389",
+            "-L", "4300:127.0.0.1:4300",
+            "tcp@free.pinggy.io"
+          )
+          $sshProc = Start-Process -FilePath "ssh" -ArgumentList $sshArgs -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
+          Write-Host "Establishing Pinggy TCP tunnel..."
+          $endpointLine = $null
+          for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Seconds 2
+            if ($sshProc.HasExited) { break }
+            try {
+              $res = Invoke-RestMethod -Uri "http://127.0.0.1:4300/urls" -ErrorAction Stop
+              if ($res.urls.Count -gt 0) {
+                $rawUrl = "$($res.urls[0])"
+                $endpointLine = ($rawUrl -replace '^tcp://','').Trim()
+                break
+              }
+            } catch {
+              # Pinggy local debugger port still booting
+            }
+            foreach ($logFile in @($outLog, $errLog)) {
+              if (Test-Path $logFile) {
+                $txt = Get-Content $logFile -Raw -ErrorAction SilentlyContinue
+                if ($txt -and $txt -match 'tcp://([a-zA-Z0-9.-]+:[0-9]+)') {
+                  $endpointLine = $Matches[1]
+                  break
+                }
+              }
+            }
+            if ($endpointLine) { break }
+          }
+
+          if (-not $endpointLine) {
+            if (Test-Path $outLog) { Get-Content $outLog }
+            if (Test-Path $errLog) { Get-Content $errLog }
+            Write-Error "Pinggy failed to return a tcp:// endpoint. Try Ngrok if Pinggy rate-limits GitHub runner IPs."
+            exit 1
+          }
+
+          Write-Host "=========================================="
+          Write-Host "CLOUDESK RDP ENDPOINT: $endpointLine"
+          Write-Host "ANDROID / WINDOWS HOST: $endpointLine"
+          Write-Host "USERNAME: cloudesk"
+          if ($env:AUTO_RDP_PASSWORD) {
+            Write-Host "PASSWORD (AUTO): $env:AUTO_RDP_PASSWORD"
+          } else {
+            Write-Host "PASSWORD: (from RDP_PASSWORD secret)"
+          }
+          Write-Host "=========================================="
+          Write-Host "RDP session is active. Cancel this workflow run from GitHub Actions or Cloudesk to shut down."
+          while (-not $sshProc.HasExited) {
+            Start-Sleep -Seconds 30
+          }
