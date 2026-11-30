@@ -5,9 +5,15 @@ on:
 
 jobs:
   windows-rdp:
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 360
     steps:
+      - name: Checkout Cloudesk Wallpaper Asset
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          sparse-checkout: .github/cloudesk-wallpaper.jpg
+
       - name: Enable Windows Remote Desktop & Configure User
         id: rdp_setup
         shell: pwsh
@@ -38,6 +44,88 @@ jobs:
           Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
           Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 1
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          powercfg /change standby-timeout-ac 0
+          powercfg /change hibernate-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Force | Out-Null
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "MaxDisconnectionTime" -Type DWord -Value 0
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "MaxIdleTime" -Type DWord -Value 0
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "ResetBroken" -Type DWord -Value 0
+          Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "fNoWallpaper" -ErrorAction SilentlyContinue
+
+      - name: Apply Custom Desktop Wallpaper
+        shell: pwsh
+        continue-on-error: true
+        env:
+          WALLPAPER_URL: ${{ secrets.WALLPAPER_URL }}
+        run: |
+          $wpDir = "C:\ProgramData\Cloudesk"
+          $wpWinDir = "C:\Windows\Web\Wallpaper\Cloudesk"
+          New-Item -ItemType Directory -Force -Path $wpDir, $wpWinDir | Out-Null
+          $wpDest = "$wpDir\wallpaper.jpg"
+          $wpWinDest = "$wpWinDir\cloudesk-wallpaper.jpg"
+          $repoWp = if ($env:GITHUB_WORKSPACE) { Join-Path $env:GITHUB_WORKSPACE ".github\cloudesk-wallpaper.jpg" } else { "" }
+
+          if ($repoWp -and (Test-Path $repoWp)) {
+            Copy-Item -Path $repoWp -Destination $wpDest -Force
+            Copy-Item -Path $repoWp -Destination $wpWinDest -Force
+          } elseif ($env:WALLPAPER_URL) {
+            Invoke-WebRequest -Uri $env:WALLPAPER_URL -OutFile $wpDest -UseBasicParsing
+            Copy-Item -Path $wpDest -Destination $wpWinDest -Force
+          }
+
+          if (Test-Path $wpDest) {
+            icacls $wpDir /grant "*S-1-1-0:(OI)(CI)RX" /Q | Out-Null
+            icacls $wpWinDir /grant "*S-1-1-0:(OI)(CI)RX" /Q | Out-Null
+
+            # 1. Replace Default User hive so new RDP logon (cloudesk) inherits wallpaper immediately
+            if (Test-Path "C:\Users\Default\NTUSER.DAT") {
+              cmd /c 'reg load HKU\CloudeskDefault "C:\Users\Default\NTUSER.DAT"' | Out-Null
+              cmd /c ('reg add "HKU\CloudeskDefault\Control Panel\Desktop" /v Wallpaper /t REG_SZ /d "' + $wpDest + '" /f') | Out-Null
+              cmd /c 'reg add "HKU\CloudeskDefault\Control Panel\Desktop" /v WallpaperStyle /t REG_SZ /d "10" /f' | Out-Null
+              cmd /c 'reg add "HKU\CloudeskDefault\Control Panel\Desktop" /v TileWallpaper /t REG_SZ /d "0" /f' | Out-Null
+              cmd /c 'reg add "HKU\CloudeskDefault\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v AppsUseLightTheme /t REG_DWORD /d 0 /f' | Out-Null
+              cmd /c 'reg add "HKU\CloudeskDefault\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v SystemUsesLightTheme /t REG_DWORD /d 0 /f' | Out-Null
+              cmd /c 'reg unload HKU\CloudeskDefault' | Out-Null
+            }
+
+            # 2. Windows PersonalizationCSP system-wide desktop image
+            New-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP" -Force | Out-Null
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP" -Name "DesktopImagePath" -Value $wpDest -Force
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP" -Name "DesktopImageUrl" -Value $wpDest -Force
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP" -Name "DesktopImageStatus" -Type DWord -Value 1 -Force
+
+            # 3. Logon & Active Setup script so Explorer clears cache & forces SPI_SETDESKWALLPAPER on first RDP connect
+            $psScript = "$wpDir\set-wallpaper.ps1"
+            $scriptLines = @(
+              '$wp = "C:\ProgramData\Cloudesk\wallpaper.jpg"'
+              'if (Test-Path $wp) {'
+              '  Remove-Item "$env:APPDATA\Microsoft\Windows\Themes\TranscodedWallpaper" -Force -ErrorAction SilentlyContinue'
+              '  Remove-Item "$env:APPDATA\Microsoft\Windows\Themes\CachedFiles\*" -Force -ErrorAction SilentlyContinue'
+              '  Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "Wallpaper" -Value $wp -Force'
+              '  Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "WallpaperStyle" -Value "10" -Force'
+              '  Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "TileWallpaper" -Value "0" -Force'
+              '  Add-Type -TypeDefinition ''using System; using System.Runtime.InteropServices; public class CloudeskWp { [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni); }'' -ErrorAction SilentlyContinue'
+              '  [CloudeskWp]::SystemParametersInfo(20, 0, $wp, 3) | Out-Null'
+              '  Start-Process -FilePath "rundll32.exe" -ArgumentList "user32.dll,UpdatePerUserSystemParameters 1, True" -NoNewWindow -ErrorAction SilentlyContinue'
+              '}'
+            )
+            Set-Content -Path $psScript -Value ($scriptLines -join "`r`n") -Encoding UTF8
+
+            $cmdLine = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$psScript`""
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "CloudeskWallpaper" -Value $cmdLine -Force
+
+            $activeSetupPath = "HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{8A69D345-C10D-4E5B-9E2A-432100000001}"
+            New-Item -Path $activeSetupPath -Force | Out-Null
+            Set-ItemProperty -Path $activeSetupPath -Name "(Default)" -Value "Cloudesk Desktop Wallpaper" -Force
+            Set-ItemProperty -Path $activeSetupPath -Name "Version" -Value "1,0,0,0" -Force
+            Set-ItemProperty -Path $activeSetupPath -Name "StubPath" -Value $cmdLine -Force
+
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $psScript
+            Write-Host "Custom Cloudesk wallpaper installed at $wpDest"
+          } else {
+            Write-Host "Wallpaper asset .github/cloudesk-wallpaper.jpg not found in repo; skipping."
+          }
 
       - name: Download & Install VS Code
         shell: pwsh
@@ -80,7 +168,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "C:\workspace" | Out-Null
 
-      - name: Start Pinggy Tunnel & Keep RDP Session Alive
+      - name: Start Pinggy Tunnel & Keep RDP Session Alive (Auto-Reconnect)
         shell: pwsh
         env:
           AUTO_RDP_PASSWORD: ${{ steps.rdp_setup.outputs.auto_pw }}
@@ -90,7 +178,6 @@ jobs:
           }
           $outLog = "C:\pinggy_out.log"
           $errLog = "C:\pinggy_err.log"
-          Remove-Item $outLog, $errLog -ErrorAction SilentlyContinue
           $sshArgs = @(
             "-i", "C:\pinggy_key",
             "-p", "443",
@@ -104,52 +191,78 @@ jobs:
             "-L", "4300:127.0.0.1:4300",
             "tcp@free.pinggy.io"
           )
-          $sshProc = Start-Process -FilePath "ssh" -ArgumentList $sshArgs -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
-          Write-Host "Establishing Pinggy TCP tunnel..."
-          $endpointLine = $null
-          for ($i = 0; $i -lt 20; $i++) {
-            Start-Sleep -Seconds 2
-            if ($sshProc.HasExited) { break }
-            try {
-              $res = Invoke-RestMethod -Uri "http://127.0.0.1:4300/urls" -ErrorAction Stop
-              if ($res.urls.Count -gt 0) {
-                $rawUrl = "$($res.urls[0])"
-                $endpointLine = ($rawUrl -replace '^tcp://','').Trim()
-                break
-              }
-            } catch {
-              # Pinggy local debugger port still booting
+          function Write-CloudeskSummary($ep) {
+            if ($env:GITHUB_STEP_SUMMARY) {
+              $pwShow = "$(if ($env:AUTO_RDP_PASSWORD) { $env:AUTO_RDP_PASSWORD } else { "(from RDP_PASSWORD secret)" })"
+              $md = @(
+                "## Cloudesk Windows RDP Ready"
+                ""
+                "| Field | Value |"
+                "| :--- | :--- |"
+                "| **Runner** | `windows-2025` |"
+                "| **Host / Port** | `$ep` |"
+                "| **Username** | `cloudesk` |"
+                "| **Password** | `$pwShow` |"
+                "| **Wallpaper** | Custom Miyabi Auto-Applied |"
+                "| **Timeout** | 360 menit (Unattended Keep-Alive) |"
+              ) -join "`n"
+              Set-Content -Path $env:GITHUB_STEP_SUMMARY -Value $md -Encoding UTF8
             }
-            foreach ($logFile in @($outLog, $errLog)) {
-              if (Test-Path $logFile) {
-                $txt = Get-Content $logFile -Raw -ErrorAction SilentlyContinue
-                if ($txt -and $txt -match 'tcp://([a-zA-Z0-9.-]+:[0-9]+)') {
-                  $endpointLine = $Matches[1]
+          }
+
+          while ($true) {
+            Remove-Item $outLog, $errLog -ErrorAction SilentlyContinue
+            $sshProc = Start-Process -FilePath "ssh" -ArgumentList $sshArgs -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
+            Write-Host "Establishing Pinggy TCP tunnel..."
+            $endpointLine = $null
+            for ($i = 0; $i -lt 20; $i++) {
+              Start-Sleep -Seconds 2
+              if ($sshProc.HasExited) { break }
+              try {
+                $res = Invoke-RestMethod -Uri "http://127.0.0.1:4300/urls" -ErrorAction Stop
+                if ($res.urls.Count -gt 0) {
+                  $rawUrl = "$($res.urls[0])"
+                  $endpointLine = ($rawUrl -replace '^tcp://','').Trim()
                   break
                 }
+              } catch {
+                # Pinggy local debugger port still booting
               }
+              foreach ($logFile in @($outLog, $errLog)) {
+                if (Test-Path $logFile) {
+                  $txt = Get-Content $logFile -Raw -ErrorAction SilentlyContinue
+                  if ($txt -and $txt -match 'tcp://([a-zA-Z0-9.-]+:[0-9]+)') {
+                    $endpointLine = $Matches[1]
+                    break
+                  }
+                }
+              }
+              if ($endpointLine) { break }
             }
-            if ($endpointLine) { break }
-          }
 
-          if (-not $endpointLine) {
-            if (Test-Path $outLog) { Get-Content $outLog }
-            if (Test-Path $errLog) { Get-Content $errLog }
-            Write-Error "Pinggy failed to return a tcp:// endpoint. Try Ngrok if Pinggy rate-limits GitHub runner IPs."
-            exit 1
-          }
+            if (-not $endpointLine) {
+              if (-not $sshProc.HasExited) { Stop-Process -Id $sshProc.Id -Force -ErrorAction SilentlyContinue }
+              Write-Warning "Pinggy tunnel timed out or disconnected. Retrying in 5s..."
+              Start-Sleep -Seconds 5
+              continue
+            }
 
-          Write-Host "=========================================="
-          Write-Host "CLOUDESK RDP ENDPOINT: $endpointLine"
-          Write-Host "ANDROID / WINDOWS HOST: $endpointLine"
-          Write-Host "USERNAME: cloudesk"
+            Write-Host "=========================================="
+            Write-Host "CLOUDESK RDP ENDPOINT: $endpointLine"
+            Write-Host "ANDROID / WINDOWS HOST: $endpointLine"
+            Write-Host "USERNAME: cloudesk"
           if ($env:AUTO_RDP_PASSWORD) {
             Write-Host "PASSWORD (AUTO): $env:AUTO_RDP_PASSWORD"
           } else {
             Write-Host "PASSWORD: (from RDP_PASSWORD secret)"
           }
-          Write-Host "=========================================="
-          Write-Host "RDP session is active. Cancel this workflow run from GitHub Actions or Cloudesk to shut down."
-          while (-not $sshProc.HasExited) {
-            Start-Sleep -Seconds 30
+            Write-Host "=========================================="
+            Write-Host "RDP session is active (unattended auto-reconnect enabled). Aman ditinggal."
+            Write-CloudeskSummary $endpointLine
+
+            while (-not $sshProc.HasExited) {
+              Start-Sleep -Seconds 25
+            }
+            Write-Host "Pinggy tunnel closed — auto-reconnecting in 3s so RDP stays alive..."
+            Start-Sleep -Seconds 3
           }
